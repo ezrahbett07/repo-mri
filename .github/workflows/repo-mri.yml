@@ -1,0 +1,68 @@
+name: repo-mri
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Only needs read access; fails the check when a PR introduces a regression.
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      # fetch-depth 0: churn and heat metrics need the full history, not a
+      # shallow clone.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install repo-mri
+        run: pip install repo-mri
+
+      - name: Scan base branch (PRs only)
+        if: github.event_name == 'pull_request'
+        run: |
+          git worktree add ../base "origin/${{ github.base_ref }}"
+          (cd ../base && repo-mri scan . --json "$GITHUB_WORKSPACE/base-report.json")
+
+      - name: Scan head
+        run: repo-mri scan . --json head-report.json
+
+      - name: Compare base vs head (PRs only)
+        if: github.event_name == 'pull_request'
+        run: repo-mri compare --base base-report.json --head head-report.json --out diff.json
+
+      # report.json is a stable artifact you can inspect or publish.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repo-mri-report
+          path: |
+            head-report.json
+            diff.json
+
+      - name: Fail on regression (PRs only)
+        if: github.event_name == 'pull_request'
+        run: |
+          python - <<'PY'
+          import json, sys
+
+          with open('diff.json') as f:
+              diff = json.load(f)
+
+          print('verdict:', diff['verdict'])
+          print('new cycles:', len(diff['new_cycles']))
+          print('new missing deps in %d manifest(s)' % len(diff['new_missing_deps']))
+          print('bus factor drops:', len(diff['bus_factor_drops']))
+          print('new dead exports:', len(diff['new_dead_exports']))
+
+          if diff['verdict'] in ('NEW_CYCLES', 'NEW_MISSING_DEPS', 'BUS_FACTOR_DROP'):
+              sys.exit(1)
+          print('no regressions introduced')
+          PY
